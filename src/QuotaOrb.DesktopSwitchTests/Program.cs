@@ -43,7 +43,7 @@ foreach (var wrapped in new[] { false, true })
     var cachePath = Path.Combine(f.Root, "data", "desktop-logins", f.B.Id + ".bin");
     File.WriteAllBytes(cachePath, encrypted);
     Check("an old desktop cache is not advertised as completed switching authorization: " + wrapped,
-        !f.Switcher.GetMessage(f.B).Contains("已保存切换授权") && f.Switcher.GetMessage(f.B).Contains("授权切换登录"));
+        !f.Switcher.GetMessage(f.B).Contains("已保存切换授权") && f.Switcher.GetMessage(f.B).Contains("登录授权"));
     Check("legacy cache disables the switch eligibility used by the UI: " + wrapped,
         !f.Switcher.HasAuthorized(f.B) && f.Switcher.GetAuthorizationState(f.B) == DesktopAuthorizationState.Legacy);
     Check("a legacy cache cannot start a switch or touch the active login: " + wrapped,
@@ -430,6 +430,7 @@ foreach (var message in new[] { "refresh_token_invalidated", "refresh_token_reus
     CryptographicOperations.ZeroMemory(saved.Login);
 }
 await AuthorizationChecks.RunAsync(root, Check);
+await SharedLoginChecks.RunAsync(root, Check);
 File.WriteAllText(Path.Combine(root, "result.json"), JsonSerializer.Serialize(new { success = true, checks }));
 Console.WriteLine($"{checks.Count} desktop switch checks passed. Synthetic test output: {root}");
 
@@ -478,8 +479,14 @@ sealed class FakeRuntime(string home) : IDesktopRuntime
 sealed class FakeProbe : IDesktopLoginProbe
 {
     public int Calls { get; private set; }
+    public bool RefreshRequested { get; private set; }
     public Func<string, DesktopIdentity, CancellationToken, Task<QuotaSnapshot>> Action { get; set; } = (_, _, _) => Task.FromResult(Fixture.Quota("b"));
-    public Task<QuotaSnapshot> VerifyAsync(string home, DesktopIdentity expected, CancellationToken token) { Calls++; return Action(home, expected, token); }
+    public Task<QuotaSnapshot> VerifyAsync(string home, DesktopIdentity expected, CancellationToken token, bool refreshToken = false)
+    {
+        Calls++;
+        RefreshRequested = refreshToken;
+        return Action(home, expected, token);
+    }
 }
 
 sealed class FakeEnrollmentSession(string home, string name) : IDesktopEnrollmentSession
@@ -508,7 +515,7 @@ sealed class FakeEnrollmentSession(string home, string name) : IDesktopEnrollmen
                 if (!HoldCompletion) Notification?.Invoke("account/login/completed", JsonSerializer.SerializeToElement(new { loginId = "synthetic-id", success = true }));
                 return Task.FromResult(JsonSerializer.SerializeToElement(new { loginId = "synthetic-id", authUrl = "https://auth.openai.com/authorize", verificationUrl = "https://auth.openai.com/codex/device", userCode = "TEST-0000" }));
             case "account/login/cancel": return Task.FromResult(JsonSerializer.SerializeToElement(new { }));
-            case "account/read": return Task.FromResult(JsonSerializer.SerializeToElement(new { account = new { type = "chatgpt", email = name + "@example.invalid" } }));
+            case "account/read": return Task.FromResult(JsonSerializer.SerializeToElement(new { account = new { type = "chatgpt", email = name + "@example.invalid", planType = "plus" } }));
             case "account/rateLimits/read":
                 if (Failure == "network") throw new CodexRpcException(-32000, "error sending request: SYNTHETIC_SECRET_BACKEND_PAYLOAD");
                 if (Failure == "empty-quota") return Task.FromResult(JsonSerializer.SerializeToElement(new { accountId = "account-" + name }));

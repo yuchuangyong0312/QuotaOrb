@@ -7,6 +7,7 @@ public sealed class AccountService : IDisposable
 {
     private readonly LocalStore store;
     private readonly CodexInstallation installation;
+    private readonly ISharedAccountLogin? sharedLogin;
     private readonly SemaphoreSlim operation = new(1, 1);
     private readonly CancellationTokenSource shutdown = new();
     private readonly Dictionary<string, (int Failures, DateTimeOffset RetryAt)> retries = new();
@@ -19,11 +20,13 @@ public sealed class AccountService : IDisposable
     public string Status { get; private set; } = "添加账号后，在官方页面完成登录授权。";
     public string? ComponentPath => installation.FindExecutable();
     public bool ComponentAvailable => ComponentPath is not null;
+    internal bool UsesSharedLogin => sharedLogin is not null;
     public event Action? Changed;
     public event Action<string, string>? Notice;
-    public AccountService(LocalStore store, CodexInstallation installation)
+    public AccountService(LocalStore store, CodexInstallation installation) : this(store, installation, null) { }
+    internal AccountService(LocalStore store, CodexInstallation installation, ISharedAccountLogin? sharedLogin)
     {
-        this.store = store; this.installation = installation; Data = store.Load();
+        this.store = store; this.installation = installation; this.sharedLogin = sharedLogin; Data = store.Load();
         if (store.PendingPrivacyWork || store.PendingDataUpgrade)
         {
             HasUnsavedChanges = true;
@@ -126,8 +129,9 @@ public sealed class AccountService : IDisposable
             foreach (var account in Data.Accounts.ToArray())
             {
                 if (shutdown.IsCancellationRequested) break;
-                if (!Data.Accounts.Contains(account) || !account.Enabled || account.AuthState != "ready") continue;
+                if (!Data.Accounts.Contains(account) || !account.Enabled) continue;
                 if (!force && retries.TryGetValue(account.Id, out var retry) && retry.RetryAt > DateTimeOffset.UtcNow) continue;
+                if (account.AuthState != "ready" && sharedLogin?.HasAuthorized(account) != true) continue;
                 await RefreshCoreAsync(account);
                 try { await Task.Delay(350, shutdown.Token); } catch (OperationCanceledException) { break; }
             }
@@ -149,9 +153,7 @@ public sealed class AccountService : IDisposable
             var epoch = verificationEpoch;
             var before = QuotaPolicy.Evaluate(account, Data.Settings.LimitId, DateTimeOffset.UtcNow);
             account.LastAttemptUtc = DateTimeOffset.UtcNow;
-            await using var client = new CodexClient(installation.RequireExecutable(), store.ProfilePath(account.Id));
-            await client.InitializeAsync(shutdown.Token);
-            await ReadAccountAndQuotaAsync(client, account, epoch, shutdown.Token);
+            await RefreshQuotaAsync(account, epoch, shutdown.Token);
             retries.Remove(account.Id);
             Status = $"{account.Name} 已同步 · {DateTime.Now:HH:mm:ss}";
             var after = QuotaPolicy.Evaluate(account, Data.Settings.LimitId, DateTimeOffset.UtcNow);
@@ -160,6 +162,28 @@ public sealed class AccountService : IDisposable
         }
         catch (Exception ex) { HandleFailure(account, ex); }
         finally { BusyAccountId = null; Save(); }
+    }
+
+    private async Task RefreshQuotaAsync(AccountRecord account, int epoch, CancellationToken token)
+    {
+        var legacyProfile = store.ProfilePath(account.Id);
+        if (sharedLogin?.HasAuthorized(account) == true)
+        {
+            try
+            {
+                var quota = await sharedLogin.ReadQuotaAsync(account, token);
+                AcceptVerifiedQuota(account, quota.Email, quota.Plan, quota.Snapshot, epoch);
+                return;
+            }
+            catch (Exception error) when ((error is SharedLoginUnavailableException or CodexRpcException { RequiresLogin: true })
+                && Directory.Exists(legacyProfile))
+            {
+                // A working quota-only login from an older version can still serve this account.
+            }
+        }
+        await using var client = new CodexClient(installation.RequireExecutable(), legacyProfile);
+        await client.InitializeAsync(token);
+        await ReadAccountAndQuotaAsync(client, account, epoch, token);
     }
 
     public async Task<LoginResult> LoginAsync(AccountRecord account, CancellationToken cancellationToken,
@@ -171,16 +195,33 @@ public sealed class AccountService : IDisposable
         try
         {
             BusyAccountId = account.Id; Status = $"请在官方登录页面授权 {account.Name}，完成后此处会自动更新。"; Changed?.Invoke();
-            await using var client = new CodexClient(installation.RequireExecutable(), store.ProfilePath(account.Id));
-            await client.InitializeAsync(linked.Token);
-            await LoginFlow.AuthorizeAsync(client, method, prompt =>
+            void ShowLogin(LoginPrompt prompt)
             {
                 if (present is not null) present(prompt);
                 else if (method == LoginMethod.Browser) Process.Start(new ProcessStartInfo(prompt.Url.AbsoluteUri) { UseShellExecute = true });
                 else throw new InvalidOperationException("设备码授权需要在授权窗口中启动。");
-            }, linked.Token);
-            account.LastAttemptUtc = DateTimeOffset.UtcNow;
-            await ReadAccountAndQuotaAsync(client, account, verificationEpoch, linked.Token);
+            }
+
+            if (sharedLogin is not null)
+            {
+                var result = await sharedLogin.AuthorizeAsync(account, method, ShowLogin, linked.Token);
+                if (!result.Success)
+                {
+                    Status = $"{account.Name}：{result.Message}";
+                    return result;
+                }
+                var quota = result.Quota ?? throw new InvalidOperationException("已保存登录。请点击“立即核验”更新额度。");
+                account.LastAttemptUtc = quota.Snapshot.FetchedAt;
+                AcceptVerifiedQuota(account, quota.Email, quota.Plan, quota.Snapshot, verificationEpoch);
+            }
+            else
+            {
+                await using var client = new CodexClient(installation.RequireExecutable(), store.ProfilePath(account.Id));
+                await client.InitializeAsync(linked.Token);
+                await LoginFlow.AuthorizeAsync(client, method, ShowLogin, linked.Token);
+                account.LastAttemptUtc = DateTimeOffset.UtcNow;
+                await ReadAccountAndQuotaAsync(client, account, verificationEpoch, linked.Token);
+            }
             retries.Remove(account.Id);
             Status = $"{account.Name} 已授权并同步。";
             return new(true, false, Status);
@@ -219,11 +260,16 @@ public sealed class AccountService : IDisposable
         account.Plan = QuotaParser.Text(who, "planType") ?? "unknown";
         var response = await client.RequestAsync("account/rateLimits/read", new { excludeResetCreditDetails = false }, token);
         var next = QuotaParser.Parse(response, DateTimeOffset.UtcNow);
+        AcceptVerifiedQuota(account, email, account.Plan, next, epoch);
+    }
+
+    private void AcceptVerifiedQuota(AccountRecord account, string? email, string plan, QuotaSnapshot next, int epoch)
+    {
         if (account.Snapshot?.ServerAccountId is { Length: > 0 } previousId && next.ServerAccountId is { Length: > 0 } newId && previousId != newId)
         { account.AuthState = "login_required"; throw new InvalidOperationException("授权的账号或工作区已改变。请新增独立条目，避免混用额度历史。"); }
         if (epoch != verificationEpoch) throw new InvalidOperationException("运行环境刚恢复，等待重新核验。");
         if (email is not null) account.Email = email;
-        account.Plan = QuotaParser.Text(who, "planType") ?? "unknown";
+        account.Plan = plan;
         QuotaPolicy.AcceptSnapshot(account, next);
     }
 
@@ -233,16 +279,26 @@ public sealed class AccountService : IDisposable
         if (!BeginOperation()) throw new InvalidOperationException("请等当前查询或授权结束。");
         try
         {
+            if (sharedLogin?.HasPending == true) throw new InvalidOperationException("请先处理未完成的账号切换。");
             BusyAccountId = account.Id; Changed?.Invoke();
+            var profile = store.ProfilePath(account.Id);
+            var hasLegacyProfile = Path.Exists(profile);
             var localDraft = account.AuthState == "unlinked" && account.Snapshot is null && account.LastSuccessUtc is null
-                && account.History.Count == 0 && !Path.Exists(store.ProfilePath(account.Id));
-            if (!localDraft)
+                && account.History.Count == 0 && !hasLegacyProfile;
+            var sharedOnly = !hasLegacyProfile && sharedLogin?.HasAuthorized(account) == true;
+            if (!localDraft && !sharedOnly)
             {
                 // Logout touches only the account's isolated credential-store entry.
-                await using var client = new CodexClient(installation.RequireExecutable(), store.ProfilePath(account.Id));
+                await using var client = new CodexClient(installation.RequireExecutable(), profile);
                 await client.InitializeAsync(shutdown.Token);
                 await client.RequestAsync("account/logout", new { }, shutdown.Token);
                 account.AuthState = "unlinked"; account.LastError = "此工具保存的授权已注销，请重新授权。";
+                HasUnsavedChanges = true;
+            }
+            sharedLogin?.RemoveSaved(account);
+            if (sharedOnly)
+            {
+                account.AuthState = "unlinked"; account.LastError = "此工具保存的授权已移除，请重新授权。";
                 HasUnsavedChanges = true;
             }
             var index = Data.Accounts.IndexOf(account);

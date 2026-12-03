@@ -9,7 +9,7 @@ public sealed record SwitchJournal(int Version, string Home, string AccountRecor
     bool AuthorizedTarget = false);
 
 internal sealed record DesktopLoginSnapshot(int QuotaOrbSnapshotVersion, byte[] Login, bool PendingEnrollment,
-    bool AuthorizedForSwitching = false);
+    bool AuthorizedForSwitching = false, bool ReleasedFromDesktop = false);
 
 public enum DesktopAuthorizationState { Missing, Legacy, Authorized, Unavailable }
 
@@ -25,11 +25,12 @@ public sealed class DesktopLoginVault
     private string Entry(string id) => Guid.TryParseExact(id, "N", out _) ? Path.Combine(root, id + ".bin") : throw new InvalidDataException("账号标识无效。");
     public bool Has(string id) => File.Exists(Entry(id));
     public bool HasPending => File.Exists(Path.Combine(root, "pending.bin"));
-    public void Save(string id, byte[] bytes, bool pendingEnrollment = false, bool authorizedForSwitching = false)
+    public void Save(string id, byte[] bytes, bool pendingEnrollment = false, bool authorizedForSwitching = false,
+        bool releasedFromDesktop = false)
     {
         DesktopLogin.Inspect(bytes);
         var serialized = JsonSerializer.SerializeToUtf8Bytes(new DesktopLoginSnapshot(2, bytes, pendingEnrollment,
-            pendingEnrollment || authorizedForSwitching));
+            pendingEnrollment || authorizedForSwitching, releasedFromDesktop));
         try { Write(Entry(id), serialized, "account/" + id); }
         finally { CryptographicOperations.ZeroMemory(serialized); }
     }
@@ -58,7 +59,7 @@ public sealed class DesktopLoginVault
         }
         finally { CryptographicOperations.ZeroMemory(bytes); if (login is not null) CryptographicOperations.ZeroMemory(login); }
     }
-    internal void SaveOutgoing(string id, byte[] bytes)
+    internal void SaveOutgoing(string id, byte[] bytes, bool releasedFromDesktop = false)
     {
         var authorized = false;
         if (Has(id))
@@ -71,7 +72,8 @@ public sealed class DesktopLoginVault
             }
             finally { CryptographicOperations.ZeroMemory(saved.Login); }
         }
-        Save(id, bytes, authorizedForSwitching: authorized);
+        // The switcher captures the outgoing file only with Codex fully stopped.
+        Save(id, bytes, authorizedForSwitching: authorized, releasedFromDesktop: authorized && releasedFromDesktop);
     }
     public void Remove(string id) { if (HasPending) throw new IOException("请先处理未完成的切换。"); var p = Entry(id); SwitchFiles.CheckPath(p); File.Delete(p); }
     public void SavePending(SwitchJournal journal)

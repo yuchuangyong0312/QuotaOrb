@@ -164,20 +164,39 @@ internal static class StartupSetting
 internal static class SafeClipboard
 {
     private static string? owned;
-    public static async void Copy(string text, bool secret)
+    private static long copyVersion;
+
+    public static void Copy(string text, bool secret)
+    {
+        if (!TryCopy(text, secret)) MessageBox.Show("剪贴板正忙，请稍后重试。", "额度管理");
+    }
+
+    public static bool TryCopy(string text, bool secret)
     {
         try
         {
-            if (!secret) { Clipboard.SetText(text); return; }
+            if (!secret)
+            {
+                Clipboard.SetText(text);
+                owned = null;
+                return true;
+            }
             var data = new DataObject(); data.SetData(DataFormats.UnicodeText, text);
             data.SetData("CanIncludeInClipboardHistory", new MemoryStream(new byte[4]));
             data.SetData("CanUploadToCloudClipboard", new MemoryStream(new byte[4]));
             Clipboard.SetDataObject(data, true); owned = text;
-            await Task.Delay(TimeSpan.FromSeconds(30));
-            if (owned == text) ClearOwned();
+            _ = ClearAfterCopyAsync(++copyVersion);
+            return true;
         }
-        catch { MessageBox.Show("剪贴板正忙，请稍后重试。", "额度管理"); }
+        catch { return false; }
     }
+
+    private static async Task ClearAfterCopyAsync(long version)
+    {
+        await Task.Delay(TimeSpan.FromSeconds(30));
+        if (version == copyVersion) ClearOwned();
+    }
+
     public static void ClearOwned()
     {
         try { if (owned is not null && Clipboard.ContainsText() && Clipboard.GetText() == owned) Clipboard.Clear(); } catch { }

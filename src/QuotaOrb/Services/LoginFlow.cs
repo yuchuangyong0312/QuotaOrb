@@ -5,7 +5,23 @@ namespace QuotaOrb.Services;
 
 public enum LoginMethod { Browser, DeviceCode }
 public sealed record LoginPrompt(LoginMethod Method, Uri Url, string? UserCode, DateTimeOffset Deadline);
-public sealed record LoginResult(bool Success, bool Cancelled, string Message);
+public sealed record LoginResult(bool Success, bool Cancelled, string Message)
+{
+    internal AuthorizedQuota? Quota { get; init; }
+}
+
+internal sealed record AuthorizedQuota(string Email, string Plan, QuotaSnapshot Snapshot);
+
+internal interface ISharedAccountLogin
+{
+    bool HasPending { get; }
+    bool HasAuthorized(AccountRecord account);
+    Task<LoginResult> AuthorizeAsync(AccountRecord account, LoginMethod method, Action<LoginPrompt> present, CancellationToken token);
+    Task<AuthorizedQuota> ReadQuotaAsync(AccountRecord account, CancellationToken token);
+    void RemoveSaved(AccountRecord account);
+}
+
+internal sealed class SharedLoginUnavailableException(string message) : InvalidOperationException(message) { }
 
 internal interface ILoginConnection
 {

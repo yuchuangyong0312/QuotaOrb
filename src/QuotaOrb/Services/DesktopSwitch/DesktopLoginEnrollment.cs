@@ -8,7 +8,9 @@ internal interface IDesktopEnrollmentSession : ILoginConnection, IAsyncDisposabl
     Task InitializeAsync(CancellationToken token);
 }
 
-// A separate official login session, never a copy of the quota profile or live desktop token.
+internal sealed record EnrolledLogin(byte[] Login, AuthorizedQuota Quota);
+
+// Creates a fresh official login shared by quota queries and desktop switching.
 // The official helper temporarily uses file storage in a private, disposable CODEX_HOME.
 public sealed class DesktopLoginEnrollment
 {
@@ -29,7 +31,7 @@ public sealed class DesktopLoginEnrollment
             if (Guid.TryParseExact(Path.GetFileName(directory), "N", out _)) DeleteAttempt(directory);
     }
 
-    internal async Task<byte[]> AcquireAsync(AccountRecord account, LoginMethod method, Action<LoginPrompt> present, CancellationToken token)
+    internal async Task<EnrolledLogin> AcquireAsync(AccountRecord account, LoginMethod method, Action<LoginPrompt> present, CancellationToken token)
     {
         var home = Path.Combine(root, Guid.NewGuid().ToString("N"));
         byte[]? result = null;
@@ -38,6 +40,7 @@ public sealed class DesktopLoginEnrollment
         try
         {
             DesktopIdentity expected;
+            AuthorizedQuota verified;
             await using (var client = connect(home))
             {
                 await client.InitializeAsync(token);
@@ -45,14 +48,21 @@ public sealed class DesktopLoginEnrollment
                 var identity = await client.RequestAsync("account/read", new { refreshToken = false }, token);
                 if (QuotaParser.Get(identity, "account") is not { ValueKind: JsonValueKind.Object } who
                     || QuotaParser.Text(who, "type") != "chatgpt"
-                    || !string.Equals(QuotaParser.Text(who, "email"), account.Email.Trim(), StringComparison.OrdinalIgnoreCase))
+                    || QuotaParser.Text(who, "email") is not { Length: > 0 and <= 254 } email)
                     throw new InvalidDataException("网页中登录的账号与所选账号不一致，请选择正确账号重新授权。");
                 var bytes = new DesktopAuthFile(home).Read();
-                try { expected = DesktopLogin.Inspect(bytes); DesktopLogin.MatchAccount(expected, account); }
+                try
+                {
+                    expected = DesktopLogin.Inspect(bytes);
+                    DesktopLogin.MatchAccount(expected, account, allowMissingEmail: true);
+                    if (!string.Equals(email, expected.Email, StringComparison.OrdinalIgnoreCase))
+                        throw new InvalidDataException("网页版授权与登录文件的账号不一致，请重新授权。");
+                }
                 finally { CryptographicOperations.ZeroMemory(bytes); }
                 var quota = QuotaParser.Parse(await client.RequestAsync("account/rateLimits/read", new { excludeResetCreditDetails = false }, token), DateTimeOffset.UtcNow);
                 if (quota.ServerAccountId != expected.AccountId || quota.Buckets.Count == 0)
                     throw new InvalidDataException("官方未返回匹配的账号额度，切换登录尚未保存，请重试。");
+                verified = new(email, QuotaParser.Text(who, "planType") ?? "unknown", quota);
             }
             // Read after the helper exits so no background refresh can leave a stale snapshot.
             token.ThrowIfCancellationRequested();
@@ -61,7 +71,7 @@ public sealed class DesktopLoginEnrollment
                 throw new InvalidDataException("授权结束时账号发生变化，切换登录尚未保存。");
             DeleteAttempt(home);
             cleaned = true;
-            var transferred = result; result = null;
+            var transferred = new EnrolledLogin(result, verified); result = null;
             return transferred;
         }
         finally

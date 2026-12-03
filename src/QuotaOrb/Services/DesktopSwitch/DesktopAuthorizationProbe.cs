@@ -17,7 +17,7 @@ public sealed record AuthorizationCheckResult(string AccountId, string Name, Aut
     public string Advice => State switch
     {
         AuthorizationCheckState.Valid => "",
-        AuthorizationCheckState.Missing or AuthorizationCheckState.Legacy or AuthorizationCheckState.Unavailable => "请点击“授权切换登录”完成授权。",
+        AuthorizationCheckState.Missing or AuthorizationCheckState.Legacy or AuthorizationCheckState.Unavailable => "请点击“登录授权”完成授权。",
         AuthorizationCheckState.NeedsRefresh => "凭据可能过期；可尝试切换时自动刷新，仍失败再重新授权。",
         _ => "可能是网络、请求限制或服务异常，请稍后重试；不代表授权失效。"
     };
@@ -27,6 +27,7 @@ public sealed record AuthorizationCheckResult(string AccountId, string Name, Aut
 public interface IDesktopAuthorizationProbe
 {
     Task<AuthorizationCheckState> CheckAsync(string accessToken, DesktopIdentity expected, CancellationToken token);
+    Task<QuotaSnapshot> ReadQuotaAsync(string accessToken, DesktopIdentity expected, CancellationToken token);
 }
 
 public sealed class DesktopAuthorizationProbe : IDesktopAuthorizationProbe
@@ -46,6 +47,22 @@ public sealed class DesktopAuthorizationProbe : IDesktopAuthorizationProbe
 
     public async Task<AuthorizationCheckState> CheckAsync(string accessToken, DesktopIdentity expected, CancellationToken token)
     {
+        try
+        {
+            await ReadQuotaAsync(accessToken, expected, excludeResetCreditDetails: true, token);
+            return AuthorizationCheckState.Valid;
+        }
+        catch (CodexRpcException error) { return error.RequiresLogin ? AuthorizationCheckState.NeedsRefresh : AuthorizationCheckState.Unconfirmed; }
+        catch (OperationCanceledException) when (!token.IsCancellationRequested) { return AuthorizationCheckState.Unconfirmed; }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or JsonException or InvalidDataException)
+        { return AuthorizationCheckState.Unconfirmed; }
+    }
+
+    public Task<QuotaSnapshot> ReadQuotaAsync(string accessToken, DesktopIdentity expected, CancellationToken token) =>
+        ReadQuotaAsync(accessToken, expected, excludeResetCreditDetails: false, token);
+
+    private async Task<QuotaSnapshot> ReadQuotaAsync(string accessToken, DesktopIdentity expected, bool excludeResetCreditDetails, CancellationToken token)
+    {
         var home = Path.Combine(root, Guid.NewGuid().ToString("N"));
         SwitchFiles.PrivateDirectory(home);
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(token);
@@ -56,15 +73,12 @@ public sealed class DesktopAuthorizationProbe : IDesktopAuthorizationProbe
             await client.InitializeAsync(timeout.Token);
             await client.RequestAsync("account/login/start", new { type = "chatgptAuthTokens", accessToken, chatgptAccountId = expected.AccountId }, timeout.Token);
             // account/read alone merely echoes local claims. Require a backend response.
-            var response = await client.RequestAsync("account/rateLimits/read", new { excludeResetCreditDetails = true }, timeout.Token);
+            var response = await client.RequestAsync("account/rateLimits/read", new { excludeResetCreditDetails }, timeout.Token);
             var quota = QuotaParser.Parse(response, DateTimeOffset.UtcNow);
-            return quota.ServerAccountId == expected.AccountId && quota.Buckets.Count > 0
-                ? AuthorizationCheckState.Valid : AuthorizationCheckState.Unconfirmed;
+            if (quota.ServerAccountId != expected.AccountId || quota.Buckets.Count == 0)
+                throw new InvalidDataException("官方未返回匹配的账号额度，请稍后重试。");
+            return quota;
         }
-        catch (CodexRpcException error) { return error.RequiresLogin ? AuthorizationCheckState.NeedsRefresh : AuthorizationCheckState.Unconfirmed; }
-        catch (OperationCanceledException) when (!token.IsCancellationRequested) { return AuthorizationCheckState.Unconfirmed; }
-        catch (Exception error) when (error is IOException or UnauthorizedAccessException or JsonException or InvalidDataException)
-        { return AuthorizationCheckState.Unconfirmed; }
         finally { SwitchFiles.DeletePrivateAttempt(root, home); }
     }
 }

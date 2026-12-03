@@ -14,10 +14,10 @@ public interface IDesktopRuntime
 
 public interface IDesktopLoginProbe
 {
-    Task<QuotaSnapshot> VerifyAsync(string home, DesktopIdentity expected, CancellationToken token);
+    Task<QuotaSnapshot> VerifyAsync(string home, DesktopIdentity expected, CancellationToken token, bool refreshToken = false);
 }
 
-public sealed class DesktopSwitcher
+public sealed class DesktopSwitcher : ISharedAccountLogin
 {
     private readonly DesktopLoginVault vault;
     private readonly IDesktopRuntime runtime;
@@ -25,6 +25,7 @@ public sealed class DesktopSwitcher
     private readonly DesktopAuthFile auth;
     private readonly DesktopLoginEnrollment? enrollment;
     private readonly IDesktopAuthorizationProbe? authorizationProbe;
+    private readonly DesktopQuotaRefresh? quotaRefresh;
     private readonly ConcurrentDictionary<string, AuthorizationCheckResult> authorizationChecks = new(StringComparer.Ordinal);
     private readonly SemaphoreSlim gate = new(1, 1);
     private readonly ConcurrentDictionary<string, string> accountMessages = new(StringComparer.Ordinal);
@@ -36,6 +37,7 @@ public sealed class DesktopSwitcher
     {
         vault = new(dataRoot); this.runtime = runtime; this.probe = probe; this.enrollment = enrollment; auth = new(runtime.Home);
         this.authorizationProbe = authorizationProbe;
+        if (authorizationProbe is not null) quotaRefresh = new(dataRoot, vault, probe);
     }
 
     public string GetAuthorizationMessage(AccountRecord? account)
@@ -46,9 +48,9 @@ public sealed class DesktopSwitcher
         return GetAuthorizationState(account) switch
         {
             DesktopAuthorizationState.Authorized => $"「{account.Name}」已保存切换授权，尚未在线检查。",
-            DesktopAuthorizationState.Legacy => $"「{account.Name}」需要独立切换授权，请点击“授权切换登录”。",
+            DesktopAuthorizationState.Legacy => $"「{account.Name}」需要重新授权。请点击“登录授权”。",
             DesktopAuthorizationState.Unavailable => $"「{account.Name}」本地切换授权无法读取或账号不匹配，请重新授权。",
-            _ => $"「{account.Name}」尚未保存切换授权。"
+            _ => $"「{account.Name}」尚未开通切换。登录授权一次即可查询和切换。"
         };
     }
 
@@ -90,11 +92,10 @@ public sealed class DesktopSwitcher
                                 byte[]? current = null;
                                 try
                                 {
-                                    current = auth.Read();
-                                    if (DesktopLogin.Inspect(current).Matches(identity))
+                                    current = ReadCurrentLogin();
+                                    if (current is not null && DesktopLogin.Inspect(current).Matches(identity))
                                     { Clear(bytes); bytes = current; current = null; }
                                 }
-                                catch (Exception error) when (error is IOException or InvalidDataException or UnauthorizedAccessException) { }
                                 finally { Clear(current); }
                             }
                             var accessToken = DesktopLogin.AccessToken(bytes);
@@ -127,7 +128,7 @@ public sealed class DesktopSwitcher
         try
         {
             var saved = vault.LoadSnapshot(account.Id); login = saved.Login;
-            DesktopLogin.MatchAccount(DesktopLogin.Inspect(login), account);
+            DesktopLogin.MatchAccount(DesktopLogin.Inspect(login), account, allowMissingEmail: saved.AuthorizedForSwitching);
             return saved.AuthorizedForSwitching ? DesktopAuthorizationState.Authorized : DesktopAuthorizationState.Legacy;
         }
         catch (Exception error) when (error is IOException or InvalidDataException or UnauthorizedAccessException or CryptographicException or JsonException)
@@ -143,9 +144,9 @@ public sealed class DesktopSwitcher
         return GetAuthorizationState(account) switch
         {
             DesktopAuthorizationState.Authorized => SavedAuthorizationMessage(account),
-            DesktopAuthorizationState.Legacy => "检测到旧版桌面登录记录，尚未确认独立切换授权。请先点击“授权切换登录”。",
-            DesktopAuthorizationState.Unavailable => "此账号的切换登录缓存无法确认，请重新点击“授权切换登录”。",
-            _ => "请点击“授权切换登录”，先为此账号完成授权。"
+            DesktopAuthorizationState.Legacy => "旧版桌面登录需要重新授权，请点击“登录授权”。",
+            DesktopAuthorizationState.Unavailable => "此账号的登录缓存无法确认，请点击“登录授权”重试。",
+            _ => "请点击“登录授权”，先为此账号完成授权。"
         };
     }
 
@@ -160,16 +161,16 @@ public sealed class DesktopSwitcher
         {
             RequireNoPending();
             if (enrollment is null) throw new InvalidOperationException("桌面授权组件不可用。");
-            if (string.IsNullOrWhiteSpace(account.Email)) throw new InvalidOperationException("请先填写此账号的登录邮箱。");
-            await runtime.ValidateAsync(token);
-            SetMessage($"正在为「{account.Name}」授权切换登录…", account);
-            bytes = await enrollment.AcquireAsync(account, method, present, token);
-            DesktopLogin.MatchAccount(DesktopLogin.Inspect(bytes), account);
+            quotaRefresh?.Recover(account.Id);
+            SetMessage($"正在为「{account.Name}」等待登录授权…", account);
+            var enrolled = await enrollment.AcquireAsync(account, method, present, token);
+            bytes = enrolled.Login;
+            DesktopLogin.MatchAccount(DesktopLogin.Inspect(bytes), account, allowMissingEmail: true);
             token.ThrowIfCancellationRequested();
             vault.Save(account.Id, bytes, pendingEnrollment: true);
             authorizationChecks.TryRemove(account.Id, out _);
             SetMessage(SavedAuthorizationMessage(account), account);
-            return new(true, false, GetMessage(account));
+            return new(true, false, GetMessage(account)) { Quota = enrolled.Quota };
         }
         catch (Exception error)
         {
@@ -183,6 +184,59 @@ public sealed class DesktopSwitcher
             return new(false, error is OperationCanceledException && token.IsCancellationRequested, GetMessage(account));
         }
         finally { Clear(bytes); gate.Release(); }
+    }
+
+    async Task<AuthorizedQuota> ISharedAccountLogin.ReadQuotaAsync(AccountRecord account, CancellationToken token)
+    {
+        if (!await gate.WaitAsync(0, token)) throw new InvalidOperationException("请等当前切换或授权结束。");
+        byte[]? login = null;
+        byte[]? current = null;
+        try
+        {
+            RequireNoPending();
+            if (authorizationProbe is null || quotaRefresh is null) throw new InvalidOperationException("登录查询组件不可用。");
+            quotaRefresh.Recover(account.Id);
+            var saved = vault.LoadSnapshot(account.Id);
+            login = saved.Login;
+            if (!saved.AuthorizedForSwitching) throw new SharedLoginUnavailableException("请先完成登录授权。");
+            var identity = DesktopLogin.Inspect(login);
+            DesktopLogin.MatchAccount(identity, account, allowMissingEmail: true);
+            if (!saved.PendingEnrollment) current = ReadCurrentLogin();
+            var active = current is not null && DesktopLogin.Inspect(current).Matches(identity);
+            QuotaSnapshot quota;
+            try
+            {
+                var accessToken = DesktopLogin.AccessToken(active ? current! : login);
+                quota = await authorizationProbe.ReadQuotaAsync(accessToken, identity, token);
+            }
+            catch (CodexRpcException error) when (error.RequiresLogin)
+            {
+                if (active)
+                    throw new SharedLoginUnavailableException("当前 Codex 登录需要更新。请在 Codex 中刷新登录后再次核验。");
+                if (!saved.PendingEnrollment)
+                {
+                    if (!saved.ReleasedFromDesktop || current is null)
+                        throw new SharedLoginUnavailableException("保存的登录凭据需更新。可先切换到此账号，或点击“登录授权”。");
+                    await runtime.ValidateAsync(token);
+                    Clear(current);
+                    current = ReadCurrentLogin();
+                    if (current is null || DesktopLogin.Inspect(current).Matches(identity))
+                        throw new SharedLoginUnavailableException("Codex 的登录状态已变化，请稍后再次核验。");
+                }
+                quota = await quotaRefresh.RefreshAsync(account.Id, saved, identity, token);
+            }
+            if (quota.ServerAccountId != identity.AccountId || quota.Buckets.Count == 0)
+                throw new InvalidDataException("官方未返回匹配的账号额度，请稍后重试。");
+            var plan = quota.Buckets.GetValueOrDefault("codex")?.Plan ?? account.Plan;
+            return new(identity.Email, plan, quota);
+        }
+        finally { Clear(login); Clear(current); gate.Release(); }
+    }
+
+    private byte[]? ReadCurrentLogin()
+    {
+        try { return auth.Read(); }
+        catch (Exception error) when (error is IOException or InvalidDataException or UnauthorizedAccessException) { return null; }
     }
 
     public async Task SaveCurrentAsync(AccountRecord account, CancellationToken token)
@@ -202,7 +256,7 @@ public sealed class DesktopSwitcher
             finally { CryptographicOperations.ZeroMemory(again); }
             token.ThrowIfCancellationRequested();
             vault.Save(account.Id, bytes);
-            SetMessage($"已保存「{account.Name}」的桌面登录。请勿在 Codex 中点击“退出登录”，否则此登录可能失效；添加其他账号请用“授权切换登录”。", account);
+            SetMessage($"已保存「{account.Name}」的桌面登录。请勿在 Codex 中点击“退出登录”，否则此登录可能失效；添加其他账号请用“登录授权”。", account);
         }
         finally { Clear(bytes); gate.Release(); }
     }
@@ -220,10 +274,11 @@ public sealed class DesktopSwitcher
             runtime.RequireStopped();
             await runtime.ValidateAsync(token);
             runtime.RequireStopped();
+            quotaRefresh?.Recover(target.Id);
             var saved = vault.LoadSnapshot(target.Id);
             replacement = saved.Login;
             if (!saved.AuthorizedForSwitching)
-                throw new InvalidOperationException("此账号尚未完成独立切换授权，请先点击“授权切换登录”。");
+                throw new InvalidOperationException("此账号尚未完成切换授权，请先点击“登录授权”。");
             var identity = DesktopLogin.Inspect(replacement);
             DesktopLogin.MatchAccount(identity, target);
             original = auth.Read();
@@ -232,7 +287,10 @@ public sealed class DesktopSwitcher
             // Save rotated tokens every time an account is left, never restore the original stale snapshot.
             // A newly authorized independent login takes precedence over an older desktop
             // session for that same account, until it has actually been installed/launched.
-            foreach (var account in previous) vault.SaveOutgoing(account.Id, original);
+            // Duplicate local records can share the outgoing credential. Do not
+            // give more than one vault entry permission to renew it.
+            foreach (var account in previous)
+                vault.SaveOutgoing(account.Id, original, releasedFromDesktop: previous.Length == 1);
             if (outgoing.Matches(identity) && !saved.PendingEnrollment)
             {
                 Clear(replacement); replacement = original.ToArray();
@@ -291,12 +349,12 @@ public sealed class DesktopSwitcher
             var reason = error switch
             {
                 OperationCanceledException => "操作已取消或核验超时。",
-                CodexRpcException { LoginInvalidated: true } => "此账号保存的登录已被官方作废，请点击“授权切换登录”重新授权。退出登录可能使已保存的登录失效。",
-                CodexRpcException { RequiresLogin: true } => "此账号的登录需要重新授权，请点击“授权切换登录”。",
+                CodexRpcException { LoginInvalidated: true } => "此账号保存的登录已被官方作废，请点击“登录授权”。退出登录可能使已保存的登录失效。",
+                CodexRpcException { RequiresLogin: true } => "此账号的登录需要更新，请点击“登录授权”。",
                 CodexRpcException { Throttled: true } => "官方核验请求过于频繁，请稍后重试。",
                 CodexRpcException => "官方核验暂未成功，请检查网络后重试；这不代表账号登录已失效。",
                 InvalidDataException or InvalidOperationException => error.Message,
-                IOException => "登录文件无法读写，请检查目录权限或重新点击“授权切换登录”。",
+                IOException => "登录文件无法读写，请检查目录权限或重新点击“登录授权”。",
                 _ => "切换未完成。"
             };
             SetMessage(restored ? reason + (journal is null ? "" : " 已恢复切换前的本地登录。")
@@ -382,7 +440,15 @@ public sealed class DesktopSwitcher
     public void RemoveSaved(AccountRecord account)
     {
         if (!gate.Wait(0)) throw new InvalidOperationException("请等待切换结束。");
-        try { RequireNoPending(); vault.Remove(account.Id); accountMessages.TryRemove(account.Id, out _); authorizationChecks.TryRemove(account.Id, out _); Changed?.Invoke(); }
+        try
+        {
+            RequireNoPending();
+            quotaRefresh?.Discard(account.Id);
+            vault.Remove(account.Id);
+            accountMessages.TryRemove(account.Id, out _);
+            authorizationChecks.TryRemove(account.Id, out _);
+            Changed?.Invoke();
+        }
         finally { gate.Release(); }
     }
     private void RequireNoPending() { if (vault.HasPending) throw new InvalidOperationException("请先处理未完成的切换：退出 Codex 后点击“恢复上次登录”。"); }

@@ -118,7 +118,7 @@
         <ScrollViewer Grid.Column="2" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled" Padding="0,1,8,0">
           <StackPanel x:Name="DetailPanel">
             <Border Style="{StaticResource DetailCard}"><StackPanel>
-              <TextBlock Text="额度授权与核验" FontWeight="SemiBold"/>
+              <TextBlock Text="登录授权与额度核验" FontWeight="SemiBold"/>
               <WrapPanel Margin="0,12,0,0">
                 <Button x:Name="LoginButton" Content="登录授权" Click="Login_Click" Padding="10,8"/>
                 <Button x:Name="VerifyButton" Content="立即核验" Click="Verify_Click" Padding="10,8" Margin="0"/>
@@ -126,9 +126,8 @@
               <TextBlock x:Name="DetailError" Foreground="#F3AE96" TextWrapping="Wrap" Margin="0,8,0,0"/>
             </StackPanel></Border>
             <Border Style="{StaticResource DetailCard}"><StackPanel>
-              <TextBlock Text="登录授权与切换" FontWeight="SemiBold"/>
+              <TextBlock Text="Codex 账号切换" FontWeight="SemiBold"/>
               <WrapPanel Margin="0,12,0,0">
-                <Button x:Name="AuthorizeDesktopButton" Content="授权切换登录" Click="AuthorizeDesktop_Click" Padding="10,8"/>
                 <Button x:Name="SwitchDesktopButton" Content="切换并打开 Codex" Click="SwitchDesktop_Click" Padding="10,8" Margin="0"/>
               </WrapPanel>
               <StackPanel x:Name="DesktopRecoveryActions" Margin="0,10,0,0" Visibility="Collapsed">

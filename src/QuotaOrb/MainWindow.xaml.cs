@@ -142,8 +142,7 @@ public partial class MainWindow : Window
         DesktopCheckProgress.Visibility = string.IsNullOrEmpty(authorizationCheckProgress) ? Visibility.Collapsed : Visibility.Visible;
         DesktopSwitchMessage.Text = desktop?.GetOperationMessage(a) ?? "";
         DesktopSwitchMessage.Visibility = string.IsNullOrEmpty(DesktopSwitchMessage.Text) ? Visibility.Collapsed : Visibility.Visible;
-        AuthorizeDesktopButton.IsEnabled = loginWindow is not null || (a is not null && desktop is not null && !pending && !Service.Busy);
-        SwitchDesktopButton.IsEnabled = authorized && !pending && !Service.Busy && a!.Enabled;
+        SwitchDesktopButton.IsEnabled = authorized && !pending && !Service.Busy && a!.Enabled && !string.IsNullOrWhiteSpace(a.Email);
         DesktopRecoveryActions.Visibility = pending ? Visibility.Visible : Visibility.Collapsed;
         RestoreDesktopButton.IsEnabled = KeepDesktopButton.IsEnabled = !Service.Busy;
         SetLoginField(EmailDisplay, CopyEmailButton, a?.Email);
@@ -160,8 +159,10 @@ public partial class MainWindow : Window
         DetailName.Text = a.Name;
         DetailError.Text = Service.ComponentAvailable ? a.LastError ?? "" : CodexInstallation.MissingMessage;
         DetailError.Visibility = string.IsNullOrEmpty(DetailError.Text) ? Visibility.Collapsed : Visibility.Visible;
-        LoginButton.Content = loginWindow is not null ? "查看授权进度" : a.AuthState == "ready" ? "重新授权" : "登录授权";
-        LoginButton.IsEnabled = loginWindow is not null || !Service.Busy; VerifyButton.IsEnabled = !Service.Busy && a.Enabled;
+        var canReauthorize = authorized || (desktop is null && a.AuthState == "ready");
+        LoginButton.Content = loginWindow is not null ? "查看授权进度" : canReauthorize ? "重新授权" : "登录授权";
+        LoginButton.IsEnabled = loginWindow is not null || (!pending && !Service.Busy);
+        VerifyButton.IsEnabled = !Service.Busy && a.Enabled;
         RechargeDetail.Text = $"订阅充值：{DateText(a.RechargeDate,a.RechargeTime)}\n订阅到期：{DateText(a.SubscriptionDate,a.SubscriptionTime)}";
     }
 
@@ -191,21 +192,6 @@ public partial class MainWindow : Window
         }
         finally { RenderDetails(); }
     }
-    private void AuthorizeDesktop_Click(object sender, RoutedEventArgs e)
-    {
-        if (loginWindow is not null) { loginWindow.WindowState = WindowState.Normal; loginWindow.Activate(); return; }
-        if (Selected is not { } account || app.DesktopSwitch is not { } desktop || Service.Busy) return;
-        ShowLoginWindow(new LoginWindow(account, async (method, present, token) =>
-        {
-            LoginResult? result = null;
-            await Service.RunDesktopOperationAsync(account, async shutdown =>
-            {
-                using var linked = CancellationTokenSource.CreateLinkedTokenSource(token, shutdown);
-                result = await desktop.AuthorizeAsync(account, method, present, linked.Token);
-            });
-            return result!;
-        }, uri => System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(uri.AbsoluteUri) { UseShellExecute = true }), desktopLogin: true));
-    }
     private async void SwitchDesktop_Click(object sender, RoutedEventArgs e) => await DesktopAction((desktop, account, token) => desktop.SwitchAsync(account, Service.Data.Accounts, Service.Data.Settings.LimitId, token));
     private async void RestoreDesktop_Click(object sender, RoutedEventArgs e)
     {
@@ -234,7 +220,7 @@ public partial class MainWindow : Window
     private void Login_Click(object sender, RoutedEventArgs e)
     {
         if (loginWindow is not null) { loginWindow.WindowState = WindowState.Normal; loginWindow.Activate(); return; }
-        if (Selected is not { } a || Service.Busy) return;
+        if (Selected is not { } a || Service.Busy || app.DesktopSwitch?.HasPending == true) return;
         ShowLoginWindow(new LoginWindow(Service, a));
     }
     internal void ShowLoginWindow(LoginWindow dialog)
@@ -300,12 +286,9 @@ public partial class MainWindow : Window
     {
         if (Selected is not { } a || Service.Busy) return;
         if (app.DesktopSwitch?.HasPending == true) { Inform("请先恢复未完成的桌面切换，再删除账号。"); return; }
-        if (MessageBox.Show(this, $"删除「{a.Name}」的本地信息、密码与历史，并注销此工具保存的授权？", "删除账号", MessageBoxButton.YesNo, MessageBoxImage.Question) != MessageBoxResult.Yes) return;
+        if (MessageBox.Show(this, $"删除「{a.Name}」的本地信息、密码与历史，并移除此工具保存的授权？", "删除账号", MessageBoxButton.YesNo, MessageBoxImage.Question) != MessageBoxResult.Yes) return;
         try
         {
-            // A failed deletion may require saving this local cache again, but it must
-            // never leave orphaned desktop credentials after deleting an account row.
-            app.DesktopSwitch?.RemoveSaved(a);
             await Service.RemoveAsync(a); selectedId = null; Render();
         }
         catch (Exception ex) { Inform(ex.Message); }

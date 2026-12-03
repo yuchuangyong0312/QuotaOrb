@@ -34,6 +34,7 @@ var missing = new CodexInstallation([], () => null);
 try
 {
     await LoginFlowChecks.RunAsync(Check);
+    await SharedAccountServiceChecks.RunAsync(root, installation, Check);
     using (var store = new LocalStore(Path.Combine(root, "DesktopOperation")))
     using (var service = new AccountService(store, installation))
     {

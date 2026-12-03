@@ -38,7 +38,7 @@ internal static class SmokeChecks
             window.Render();window.UpdateLayout();
             Check("native five-account list",window.AccountsGrid.Items.Count==5);
             Check("UI smoke never opens the real desktop login cache",app.DesktopSwitch is null&&!Directory.Exists(Path.Combine(root,"desktop-logins")));
-            Check("desktop switch requires a saved login and live adapter",!window.AuthorizeDesktopButton.IsEnabled&&!window.SwitchDesktopButton.IsEnabled&&window.DesktopRecoveryActions.Visibility==Visibility.Collapsed);
+            Check("desktop switch requires a saved login and live adapter",!window.SwitchDesktopButton.IsEnabled&&window.DesktopRecoveryActions.Visibility==Visibility.Collapsed);
             Check("batch authorization check requires a live adapter", !window.CheckAuthorizationsButton.IsEnabled);
             Check("only dashboard exists, no floating window",app.Windows.Count==1&&window.ShowInTaskbar);
             Check("window and sidebar use the high-resolution embedded logo",window.Icon is BitmapSource { PixelWidth: 256, PixelHeight: 256 }&&window.BrandLogo.Source is BitmapSource { PixelWidth: 256, PixelHeight: 256 });
@@ -280,15 +280,24 @@ internal static class SmokeChecks
     {
         var token = CancellationToken.None;
         var finished = new TaskCompletionSource<LoginResult>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var ready = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var methods = new List<LoginMethod>();
+        var copied = new List<string>();
+        var opened = new List<Uri>();
+        var webLink = new Uri("https://auth.openai.com/oauth/authorize?state=synthetic%2Btest&redirect_uri=http%3A%2F%2Flocalhost%3A1455%2Fauth%2Fcallback");
+        var deviceLink = new Uri("https://auth.openai.com/codex/device");
         var fixture = new AccountRecord { Name = "授权窗口测试", Email = "login@example.invalid" };
         var dialog = new LoginWindow(fixture, async (method, present, cancellation) =>
         {
             methods.Add(method); token = cancellation;
-            present(new(method, new Uri("https://auth.openai.com/codex/device"), method == LoginMethod.DeviceCode ? "TEST-0000" : null, DateTimeOffset.UtcNow.AddMinutes(15)));
+            await ready.Task.WaitAsync(cancellation);
+            present(new(method, method == LoginMethod.Browser ? webLink : deviceLink,
+                method == LoginMethod.DeviceCode ? "TEST-0000" : null, DateTimeOffset.UtcNow.AddMinutes(15)));
             return await finished.Task.WaitAsync(cancellation);
-        }, _ => { });
+        }, uri => opened.Add(uri), sharedLogin: true, copyLink: value => { copied.Add(value); return true; });
         window.ShowLoginWindow(dialog);
+        check("a preparing login has no copyable link", !dialog.CopyLinkButton.IsEnabled);
+        ready.SetResult();
         await Task.Delay(100); dialog.UpdateLayout();
         check("authorization window has a native minimize control",dialog.ResizeMode==ResizeMode.CanMinimize);
         check("modeless authorization leaves native dashboard and copy buttons enabled",NativeWindowEnabled(new System.Windows.Interop.WindowInteropHelper(window).Handle)&&window.CopyEmailButton.IsEnabled);
@@ -298,14 +307,26 @@ internal static class SmokeChecks
         check("titlebar close minimizes without cancelling authorization",dialog.WindowState==WindowState.Minimized&&!token.IsCancellationRequested&&dialog.IsAuthorizing);
         window.LoginButton.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
         check("dashboard reopens the same pending authorization",dialog.WindowState==WindowState.Normal&&methods.Count==1);
+        check("the shared authorization window explains that one login enables both features", dialog.StatusText.Text.Contains("更新额度并保存切换授权"));
         dialog.UpdateLayout();Capture(dialog,Path.Combine(root,"login-waiting.png"));
+        dialog.CopyLinkButton.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+        check("copy login link preserves the exact browser URL and the same pending authorization",
+            dialog.CopyLinkButton.IsVisible && dialog.CopyLinkButton.IsEnabled && copied.SequenceEqual(new[] { webLink.AbsoluteUri })
+            && opened.SequenceEqual(new[] { webLink }) && methods.Count == 1 && dialog.IsAuthorizing && !token.IsCancellationRequested
+            && dialog.StatusText.Text.Contains("无痕窗口"));
+        dialog.UpdateLayout(); Capture(dialog, Path.Combine(root, "login-link-copied.png"));
         dialog.DeviceButton.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
         await Task.Delay(100);dialog.UpdateLayout();
         check("device-code fallback cancels prior attempt before starting the next",methods.SequenceEqual(new[]{LoginMethod.Browser,LoginMethod.DeviceCode})&&dialog.Code.Text=="TEST-0000"&&dialog.IsAuthorizing);
+        dialog.CopyLinkButton.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+        check("device fallback copies its own verification URL instead of the cancelled browser link",
+            copied.SequenceEqual(new[] { webLink.AbsoluteUri, deviceLink.AbsoluteUri }) && dialog.Code.Text == "TEST-0000");
         Capture(dialog,Path.Combine(root,"login-device-code.png"));
         finished.SetResult(new(false,false,"本次官方授权未完成。请关闭旧登录网页后重试，或改用设备码授权。"));
         await Task.Delay(100);dialog.UpdateLayout();
         check("failed authorization retains a retry action and clears transient code",dialog.IsVisible&&!dialog.IsAuthorizing&&dialog.DeviceButton.Content?.ToString()=="重新授权"&&dialog.Code.Text=="");
+        dialog.CopyLinkButton.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+        check("finished authorization no longer copies a stale login link", !dialog.CopyLinkButton.IsEnabled && copied.Count == 2);
         Capture(dialog,Path.Combine(root,"login-retry.png"));
         finished=new(TaskCreationOptions.RunContinuationsAsynchronously);
         dialog.DeviceButton.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
@@ -314,21 +335,23 @@ internal static class SmokeChecks
         dialog.CancelButton.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
         await Task.Delay(100);
         check("explicit cancel ends authorization and closes the window",token.IsCancellationRequested&&!dialog.IsAuthorizing&&!dialog.IsVisible);
-        var desktopDialog = new LoginWindow(fixture, async (method, present, cancellation) =>
+        var fallbackDialog = new LoginWindow(fixture, async (method, present, cancellation) =>
         {
-            present(new(method, new Uri("https://auth.openai.com/codex/device"), null, DateTimeOffset.UtcNow.AddMinutes(15)));
+            present(new(method, webLink, null, DateTimeOffset.UtcNow.AddMinutes(15)));
             await Task.Delay(Timeout.Infinite, cancellation);
             return new(false, true, "Cancelled");
-        }, _ => { }, desktopLogin: true);
-        window.ShowLoginWindow(desktopDialog);
-        await Task.Delay(100); desktopDialog.UpdateLayout();
-        check("desktop enrollment uses a distinct modeless authorization window",desktopDialog.Title=="授权切换登录"&&desktopDialog.StatusText.Text.Contains("保存切换登录")&&NativeWindowEnabled(new System.Windows.Interop.WindowInteropHelper(window).Handle));
-        window.AuthorizeDesktopButton.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
-        check("desktop enrollment progress reopens without starting another attempt",desktopDialog.IsAuthorizing&&desktopDialog.IsVisible);
-        Capture(desktopDialog,Path.Combine(root,"login-desktop.png"));
-        desktopDialog.CancelButton.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+        }, _ => throw new System.ComponentModel.Win32Exception(), sharedLogin: true,
+            copyLink: value => { copied.Add(value); return true; });
+        window.ShowLoginWindow(fallbackDialog);
+        await Task.Delay(100); fallbackDialog.UpdateLayout();
+        check("browser launch failure keeps the same login available to copy", fallbackDialog.IsAuthorizing
+            && fallbackDialog.CopyLinkButton.IsEnabled && fallbackDialog.StatusText.Text.Contains("未能打开默认浏览器"));
+        fallbackDialog.CopyLinkButton.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+        check("the user can continue with the copied URL after automatic browser launch fails",
+            copied.Count == 3 && copied[^1] == webLink.AbsoluteUri && fallbackDialog.IsAuthorizing);
+        fallbackDialog.CancelButton.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
         await Task.Delay(100);
-        check("desktop enrollment explicit cancel closes only its own window",!desktopDialog.IsVisible&&window.IsVisible);
+        check("cancelling copied-link authorization leaves the dashboard available", !fallbackDialog.IsVisible && window.IsVisible);
     }
     [System.Runtime.InteropServices.DllImport("user32.dll", EntryPoint="IsWindowEnabled")]
     [return:System.Runtime.InteropServices.MarshalAs(System.Runtime.InteropServices.UnmanagedType.Bool)]

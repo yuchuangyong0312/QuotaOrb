@@ -51,9 +51,10 @@ public static class DesktopLogin
         { throw new InvalidDataException("桌面登录文件格式不支持或账号信息不一致，请在 Codex 中重新登录后保存。"); }
     }
 
-    public static void MatchAccount(DesktopIdentity identity, AccountRecord account)
+    public static void MatchAccount(DesktopIdentity identity, AccountRecord account, bool allowMissingEmail = false)
     {
-        if (!string.Equals(identity.Email, account.Email.Trim(), StringComparison.OrdinalIgnoreCase)
+        if ((!(allowMissingEmail && string.IsNullOrWhiteSpace(account.Email))
+                && !string.Equals(identity.Email, account.Email.Trim(), StringComparison.OrdinalIgnoreCase))
             || (account.Snapshot?.ServerAccountId is { Length: > 0 } serverId && identity.AccountId != serverId))
             throw new InvalidDataException("桌面当前登录与所选账号不一致，未保存或切换任何账号。");
     }

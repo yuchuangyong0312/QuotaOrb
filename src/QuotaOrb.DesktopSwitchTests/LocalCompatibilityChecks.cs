@@ -83,7 +83,7 @@ internal static class LocalCompatibilityChecks
                 var account = QuotaParser.Get(response, "account");
                 if (account is not { } value || QuotaParser.Text(value, "email") != identity.Email)
                     throw new InvalidDataException("Official identity read did not match the provided access token.");
-                var limits = await client.RequestAsync("account/rateLimits/read", new { excludeResetCreditDetails = true }, default);
+                var limits = await client.RequestAsync("account/rateLimits/read", new { excludeResetCreditDetails = false }, default);
                 var quota = QuotaParser.Parse(limits, DateTimeOffset.UtcNow);
                 if (quota.ServerAccountId != identity.AccountId || quota.Buckets.Count == 0)
                     throw new InvalidDataException("Official quota response did not match the expected account.");

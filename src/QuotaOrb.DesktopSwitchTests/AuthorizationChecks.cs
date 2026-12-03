@@ -70,6 +70,15 @@ internal static class AuthorizationChecks
             check("isolated check sends no refresh token and cleans its profile: " + scenario, session!.AccessOnly && !Directory.EnumerateDirectories(Path.Combine(data, "desktop-checks")).Any());
         }
         {
+            var data = Path.Combine(root, Guid.NewGuid().ToString("N"));
+            FakeAuthorizationSession? session = null;
+            var reader = new DesktopAuthorizationProbe(data, home => session = new(home, "zero-quota"));
+            var bytes = Fixture.Login("b");
+            var quota = await reader.ReadQuotaAsync(DesktopLogin.AccessToken(bytes), DesktopLogin.Inspect(bytes), default);
+            check("shared quota includes reset details without sending a refresh token", quota.ServerAccountId == "account-b"
+                && session is { AccessOnly: true, IncludesResetDetails: true, Disposed: true });
+        }
+        {
             var home = Path.Combine(root, Guid.NewGuid().ToString("N")); Directory.CreateDirectory(home);
             await using var client = CodexClient.ForAuthorizationCheck(Environment.ProcessPath!, home);
             await client.InitializeAsync(default);
@@ -101,14 +110,19 @@ sealed class FakeAuthorizationProbe : IDesktopAuthorizationProbe
 {
     public List<string> Seen { get; } = [];
     public Func<string, DesktopIdentity, CancellationToken, Task<AuthorizationCheckState>> Action { get; set; } = (_, _, _) => Task.FromResult(AuthorizationCheckState.Valid);
+    public Func<string, DesktopIdentity, CancellationToken, Task<QuotaSnapshot>> QuotaAction { get; set; } =
+        (_, id, _) => Task.FromResult(Fixture.Quota(id.AccountId["account-".Length..]));
     public Task<AuthorizationCheckState> CheckAsync(string accessToken, DesktopIdentity expected, CancellationToken token)
     { Seen.Add(accessToken); return Action(accessToken, expected, token); }
+    public Task<QuotaSnapshot> ReadQuotaAsync(string accessToken, DesktopIdentity expected, CancellationToken token)
+    { Seen.Add(accessToken); return QuotaAction(accessToken, expected, token); }
 }
 
 sealed class FakeAuthorizationSession(string home, string scenario) : IDesktopEnrollmentSession
 {
     public bool AccessOnly { get; private set; }
     public bool Disposed { get; private set; }
+    public bool IncludesResetDetails { get; private set; }
     public List<string> Methods { get; } = [];
     public Task Completion { get; } = new TaskCompletionSource().Task;
     public event Action<string, JsonElement>? Notification { add { } remove { } }
@@ -124,6 +138,7 @@ sealed class FakeAuthorizationSession(string home, string scenario) : IDesktopEn
             return Task.FromResult(JsonSerializer.SerializeToElement(new { type = "chatgptAuthTokens" }));
         }
         if (method != "account/rateLimits/read") throw new Exception("unexpected request");
+        IncludesResetDetails = !JsonSerializer.SerializeToElement(parameters).GetProperty("excludeResetCreditDetails").GetBoolean();
         if (scenario == "expired") throw new CodexRpcException(-32000, "401 expired SYNTHETIC_SECRET");
         if (scenario == "network") throw new CodexRpcException(-32000, "network SYNTHETIC_SECRET");
         if (scenario == "empty") return Task.FromResult(JsonSerializer.SerializeToElement(new { accountId = "account-b" }));

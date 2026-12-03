@@ -53,17 +53,17 @@ public partial class App : Application
         try
         {
             Store = new LocalStore(root);
-            Service = new AccountService(Store,new CodexInstallation());
+            var installation = new CodexInstallation();
             if (!smoke)
             {
                 try
                 {
-                    var installation = new CodexInstallation();
                     DesktopSwitch = new DesktopSwitcher(root, new WindowsDesktopRuntime(installation), new DesktopLoginProbe(installation), new DesktopLoginEnrollment(root, installation), new DesktopAuthorizationProbe(root, installation));
                     DesktopSwitch.Changed += () => Dispatcher.InvokeAsync(UpdateViews);
                 }
-                catch { DesktopSwitchError = "登录授权与切换暂时无法启动，请重启额度工具后重试。额度查询仍可使用。"; }
+                catch { DesktopSwitchError = "账号切换暂时无法启动，请重启额度工具后重试。额度查询仍可使用。"; }
             }
+            Service = new AccountService(Store, installation, DesktopSwitch);
             if (smoke) SmokeChecks.Seed(Service);
             Service.Changed += UpdateViews;
             Service.Notice += ShowNotice;
