@@ -43,7 +43,7 @@
 
 ## 支持范围与存储
 
-账号切换支持已验证的 Windows 包 `OpenAI.Codex_2p2nqsd0c76g0` 及查询组件版本。2.2.0 新增支持桌面 `26.1120.6357.0` 和 CLI `0.171.0-alpha.13.2`。完整支持列表见 [WindowsDesktopRuntime.cs](../src/QuotaOrb/Services/DesktopSwitch/WindowsDesktopRuntime.cs)。自定义 `CODEX_HOME`、keyring/auto/加密桌面登录存储和 API Key 登录不支持切换。
+账号切换支持已验证的 Windows 包 `OpenAI.Codex_2p2nqsd0c76g0` 及查询组件版本。2.2.1 新增支持桌面 `26.1123.13983.0` 和 CLI `0.173.0-alpha.4.1`。完整支持列表见 [WindowsDesktopRuntime.cs](../src/QuotaOrb/Services/DesktopSwitch/WindowsDesktopRuntime.cs)。自定义 `CODEX_HOME`、keyring/auto/加密桌面登录存储和 API Key 登录不支持切换。
 
 2026-10-16 对新增版本检查了注册启动入口、当前登录文件格式、隔离的虚构 A/B/A 登录文件识别，以及仅使用访问令牌的官方身份与额度接口。检查没有改写当前桌面登录；没有自动关闭桌面应用或执行真实账号间的桌面切换，实际切换仍应按下方步骤验收。
 

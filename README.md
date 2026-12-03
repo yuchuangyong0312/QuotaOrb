@@ -1,6 +1,8 @@
 # QuotaOrb · 额度管理
 
-Windows 桌面 Codex 多账号额度助手。**2.2.0 · MIT 开源 · Windows 10/11 x64**。
+Windows 桌面 Codex 多账号额度助手。**2.2.1 · MIT 开源 · Windows 10/11 x64**。
+
+**2.2.1**支持已验证的 Codex 桌面 `26.1123.13983.0` 和查询组件 `0.173.0-alpha.4.1`，恢复升级后的账号切换。
 
 **2.2.0**将额度查询和桌面切换合并为一次登录授权。授权窗口可以复制登录链接，在本机的浏览器无痕窗口继续登录。
 
@@ -92,19 +94,19 @@ Windows 桌面 Codex 多账号额度助手。**2.2.0 · MIT 开源 · Windows 10
 dotnet run --project src/QuotaOrb.Tests -c Release
 dotnet run --project src/QuotaOrb.ServiceTests -c Release
 dotnet run --project src/QuotaOrb.DesktopSwitchTests -c Release
-dotnet publish src/QuotaOrb/QuotaOrb.csproj -c Release -r win-x64 --self-contained true -p:RestoreLockedMode=true -p:IncludeSourceRevisionInInformationalVersion=false -o dist/QuotaOrb-2.2.0
+dotnet publish src/QuotaOrb/QuotaOrb.csproj -c Release -r win-x64 --self-contained true -p:RestoreLockedMode=true -p:IncludeSourceRevisionInInformationalVersion=false -o dist/QuotaOrb-2.2.1
 ```
 
 也可运行 `scripts/bootstrap.ps1` 下载并校验官方 SDK 到项目 `.tools`，再运行 `scripts/publish.ps1` 生成包含安装脚本、许可证和校验文件的内部发布目录。
 
 安装或更新后，从受管理的终端（如 Codex）启动长期运行的工具时，使用 `scripts/start-local.ps1`。它通过现有 Windows 桌面启动，避免工具继承终端的进程作业、随宿主退出而被结束；桌面不可用时会报错，请从桌面快捷方式打开。直接双击 EXE 或桌面快捷方式也可正常使用。
 
-启动独立性回归检查可在 PowerShell 7 中运行 `scripts/test-launch-lifetime.ps1 -ExecutablePath .\dist\QuotaOrb-2.2.0\QuotaOrb.exe`。检查使用独立虚构数据，关闭模拟启动宿主及其进程作业后，要求工具仍能完成原生界面检查。加 `-LegacyStart` 可复现旧启动方式导致的失败。
+启动独立性回归检查可在 PowerShell 7 中运行 `scripts/test-launch-lifetime.ps1 -ExecutablePath .\dist\QuotaOrb-2.2.1\QuotaOrb.exe`。检查使用独立虚构数据，关闭模拟启动宿主及其进程作业后，要求工具仍能完成原生界面检查。加 `-LegacyStart` 可复现旧启动方式导致的失败。
 
 原生界面检查需安装 Codex，指定**全新独立**的测试目录：
 
 ```powershell
-.\dist\QuotaOrb-2.2.0\QuotaOrb.exe --smoke-test --skip-auth-handoff --data-root C:\Temp\QuotaOrb-Smoke-New
+.\dist\QuotaOrb-2.2.1\QuotaOrb.exe --smoke-test --skip-auth-handoff --data-root C:\Temp\QuotaOrb-Smoke-New
 ```
 
 测试仅使用虚构账号，并生成界面截图。`--skip-auth-handoff` 避免占用真实授权回调端口；省略它会在隔离目录启动并取消一个未登录的官方授权会话，不自动打开浏览器。不要指向实际账号目录。
